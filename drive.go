@@ -2,6 +2,7 @@ package proton_api_bridge
 
 import (
 	"context"
+	"sync"
 
 	"github.com/rclone/Proton-API-Bridge/common"
 	"golang.org/x/sync/semaphore"
@@ -29,6 +30,12 @@ type ProtonDrive struct {
 	cache                *cache
 	blockUploadSemaphore *semaphore.Weighted
 	blockCryptoSemaphore *semaphore.Weighted
+
+	// Public keyrings of external signers (e.g. the owner of a shared-with-me
+	// share), fetched lazily from the keys API and cached by email address.
+	// A nil entry records a failed lookup so it is not retried on every link.
+	pubKeyCache   map[string]*crypto.KeyRing
+	pubKeyCacheMu sync.Mutex
 }
 
 func NewDefaultConfig() *common.Config {
@@ -149,6 +156,7 @@ func NewProtonDrive(ctx context.Context, config *common.Config, authHandler prot
 		cache:                newCache(config.EnableCaching, config.GetLogger()),
 		blockUploadSemaphore: semaphore.NewWeighted(int64(config.ConcurrentBlockUploadCount)),
 		blockCryptoSemaphore: semaphore.NewWeighted(int64(config.ConcurrentFileCryptoCount)),
+		pubKeyCache:          make(map[string]*crypto.KeyRing),
 	}, credentials, nil
 }
 
@@ -189,8 +197,17 @@ func (protonDrive *ProtonDrive) getSignatureVerificationKeyring(emailAddresses [
 	}
 
 	for _, emailAddress := range emailAddresses {
+		if emailAddress == "" {
+			continue
+		}
 		if addr, ok := protonDrive.addrData[emailAddress]; ok {
 			if err := addKeysFromKR(ret, protonDrive.addrKRs[addr.ID]); err != nil {
+				return nil, err
+			}
+		} else if externalKR := protonDrive.getExternalPublicKeyRing(emailAddress); externalKR != nil {
+			// Signer is not one of our own addresses (e.g. the owner of a
+			// shared-with-me share) - verify with their public keys instead.
+			if err := addKeysFromKR(ret, externalKR); err != nil {
 				return nil, err
 			}
 		}
@@ -204,4 +221,35 @@ func (protonDrive *ProtonDrive) getSignatureVerificationKeyring(emailAddresses [
 		return nil, ErrNoKeyringForSignatureVerification
 	}
 	return ret, nil
+}
+
+// getExternalPublicKeyRing fetches and caches the public keys of a signer that
+// is not one of this account's addresses, such as the owner of a folder shared
+// with this account. Verification still fails downstream on a bad signature.
+func (protonDrive *ProtonDrive) getExternalPublicKeyRing(email string) *crypto.KeyRing {
+	protonDrive.pubKeyCacheMu.Lock()
+	defer protonDrive.pubKeyCacheMu.Unlock()
+
+	if kr, ok := protonDrive.pubKeyCache[email]; ok {
+		return kr
+	}
+
+	logger := protonDrive.Config.GetLogger()
+
+	publicKeys, _, err := protonDrive.c.GetPublicKeys(context.Background(), email)
+	if err != nil {
+		logger.Warnf("failed to fetch public keys of %s for signature verification: %v", email, err)
+		protonDrive.pubKeyCache[email] = nil
+		return nil
+	}
+
+	kr, err := publicKeys.GetKeyRing()
+	if err != nil || kr == nil || kr.CountEntities() == 0 {
+		logger.Warnf("no usable public keys of %s for signature verification: %v", email, err)
+		protonDrive.pubKeyCache[email] = nil
+		return nil
+	}
+
+	protonDrive.pubKeyCache[email] = kr
+	return kr
 }
