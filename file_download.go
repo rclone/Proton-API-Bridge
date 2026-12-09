@@ -70,7 +70,7 @@ func (reader *FileDownloadReader) populateBufferOnRead() (err error) {
 		defer utility.CheckClose(blockReader, &err)
 
 		var signatureVerificationKR *crypto.KeyRing
-		signatureVerificationKR, err = reader.protonDrive.getSignatureVerificationKeyring([]string{reader.link.SignatureEmail}, reader.nodeKR)
+		signatureVerificationKR, err = reader.protonDrive.getSignatureVerificationKeyring([]string{reader.link.SignatureEmail, reader.revision.Blocks[i].SignatureEmail}, reader.nodeKR)
 		if err != nil {
 			return err
 		}
